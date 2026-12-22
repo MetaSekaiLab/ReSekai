@@ -9,48 +9,93 @@ static class Shader
     sealed record Variant(string[] Keywords, string Vertex, string Fragment, int Version);
     static readonly string[] Blends = "Zero One DstColor SrcColor OneMinusDstColor SrcAlpha OneMinusSrcColor DstAlpha OneMinusDstAlpha SrcAlphaSaturate OneMinusSrcAlpha".Split(' ');
     static readonly string[] Comparisons = "Off Never Less Equal LEqual Greater NotEqual GEqual Always".Split(' ');
+    static readonly string[] Culls = "Off Front Back".Split(' ');
     static readonly string[] Stencils = "Keep Zero Replace IncrSat DecrSat Invert IncrWrap DecrWrap".Split(' ');
-    static readonly HashSet<string> Stereo = ["STEREO_INSTANCING_ON", "STEREO_MULTIVIEW_ON", "STEREO_CUBEMAP_RENDER_ON", "UNITY_SINGLE_PASS_STEREO"];
+    internal static readonly HashSet<string> Stereo = ["STEREO_INSTANCING_ON", "STEREO_MULTIVIEW_ON", "STEREO_CUBEMAP_RENDER_ON", "UNITY_SINGLE_PASS_STEREO"];
     static string N(float value) => value.ToString("R", CultureInfo.InvariantCulture);
 
-    public static string Generate(Value shader, Action<string> issue)
+    // issue 的第二个参数表示是否算作错误。
+    public static string Generate(Value shader, Action<string, bool> issue)
     {
         Value form = shader["m_ParsedForm"];
         var subShaders = form["m_SubShaders"].Items;
         string fallback = form["m_FallbackName"].Text;
         if (subShaders.Length == 0 && fallback.Length == 0) throw new InvalidDataException("没有 SubShader 或 Fallback");
-        StringBuilder text = new($"// 从 GLES3 程序重建，需要 OpenGLCore 或 OpenGLES3。\nShader {Yaml.Quote(form["m_Name"].Text)}\n{{\n");
+        StringBuilder text = new($"// 从 GLES3 程序重建：GLSL 程序用于 OpenGLCore 和 OpenGLES3，HLSL 程序（若有）用于 Metal。\nShader {Yaml.Quote(form["m_Name"].Text)}\n{{\n");
         text.AppendLine("Properties {");
         foreach (var property in form["m_PropInfo"]["m_Props"].Items) text.AppendLine(Property(property));
         text.AppendLine("}");
-        byte[][] segments = subShaders.Length == 0 ? [] : Segments(shader);
-        foreach (var sub in subShaders)
+        byte[][] segments = subShaders.Length == 0 ? [] : Segments(shader, 9);
+        var programs = subShaders.Select(sub => sub["m_Passes"].Items.Select(pass => Recover(pass, segments, issue)).ToArray()).ToArray();
+        var metal = Metal(shader, programs, issue);
+        // Unity 每个 Pass 只收一段程序，两种版本因此各占一个 SubShader，紧挨着写以保持原来的先后次序。
+        // 带程序的 Pass 在没有对应程序的图形接口上会被去掉；没有程序段的 Pass 则算固定管线，永远有效，会使整个 SubShader 被选中。
+        // 所以 Metal 版写在前面，并省去没有程序的 Pass。
+        foreach (var (i, sub) in subShaders.Index())
         {
-            text.AppendLine("SubShader {");
-            text.AppendLine(Tags(sub["m_Tags"]));
-            text.AppendLine("LOD " + sub["m_LOD"].Number);
-            foreach (var pass in sub["m_Passes"].Items)
-            {
-                if (pass["m_Type"].Number == 1) { text.AppendLine("UsePass " + Yaml.Quote(pass["m_UseName"].Text)); continue; }
-                if (pass["m_Type"].Number == 2) { text.AppendLine("GrabPass { " + (pass["m_TextureName"].Text.Length == 0 ? "" : Yaml.Quote(pass["m_TextureName"].Text)) + " }"); continue; }
-                var state = pass["m_State"];
-                text.AppendLine("Pass {");
-                if (state["m_Name"].Text.Length > 0) text.AppendLine("Name " + Yaml.Quote(state["m_Name"].Text));
-                text.AppendLine(Tags(state["m_Tags"]));
-                text.Append(State(state));
-                try { string program = Program(pass, segments, issue); text.AppendLine("GLSLPROGRAM").Append(program).AppendLine("ENDGLSL"); }
-                catch (Exception error) when (error is InvalidDataException or NotSupportedException)
-                {
-                    // 保留已经恢复的属性与渲染状态，失败的 Pass 显式标记。
-                    issue($"Pass {state["m_Name"].Text} 程序未恢复：{error.Message}");
-                    text.AppendLine("// 此 Pass 的程序未恢复。");
-                }
-                text.AppendLine("}");
-            }
-            text.AppendLine("}");
+            if (metal[i].Any(p => p is not null)) text.Append(SubShader(sub, metal[i], "HLSL"));
+            text.Append(SubShader(sub, programs[i], "GLSL"));
         }
         if (fallback.Length > 0) text.AppendLine("Fallback " + Yaml.Quote(fallback));
         return text.AppendLine("}").ToString().ReplaceLineEndings("\n");
+    }
+
+    static string SubShader(Value sub, string?[] programs, string language)
+    {
+        StringBuilder text = new("SubShader {" + Environment.NewLine);
+        text.AppendLine(Tags(sub["m_Tags"]));
+        text.AppendLine("LOD " + sub["m_LOD"].Number);
+        foreach (var (pass, program) in sub["m_Passes"].Items.Zip(programs))
+        {
+            if (pass["m_Type"].Number == 1) { text.AppendLine("UsePass " + Yaml.Quote(pass["m_UseName"].Text)); continue; }
+            if (pass["m_Type"].Number == 2) { text.AppendLine("GrabPass { " + (pass["m_TextureName"].Text.Length == 0 ? "" : Yaml.Quote(pass["m_TextureName"].Text)) + " }"); continue; }
+            if (program is null && language == "HLSL") continue;
+            var state = pass["m_State"];
+            text.AppendLine("Pass {");
+            if (state["m_Name"].Text.Length > 0) text.AppendLine("Name " + Yaml.Quote(state["m_Name"].Text));
+            text.AppendLine(Tags(state["m_Tags"]));
+            text.Append(State(state));
+            // 保留已经恢复的属性与渲染状态，失败的 Pass 显式标记。
+            if (program is null) text.AppendLine("// 此 Pass 的程序未恢复。");
+            else text.AppendLine(language + "PROGRAM").Append(program).AppendLine("END" + language);
+            text.AppendLine("}");
+        }
+        return text.AppendLine("}").ToString();
+    }
+
+    static string? Recover(Value pass, byte[][] segments, Action<string, bool> issue)
+    {
+        if (pass["m_Type"].Number is 1 or 2) return null;
+        try { return Program(pass, segments, issue); }
+        catch (Exception error) when (error is InvalidDataException or NotSupportedException)
+        {
+            issue($"Pass {pass["m_State"]["m_Name"].Text} 程序未恢复：{error.Message}", true);
+            return null;
+        }
+    }
+
+    // 与 programs 逐一对应的 Metal 程序，没有的为 null。Metal 版是附加的，缺少时不算错误，也不影响 GLSL 版。
+    static string?[][] Metal(Value shader, string?[][] programs, Action<string, bool> issue)
+    {
+        var result = programs.Select(p => new string?[p.Length]).ToArray();
+        var recovered = programs.SelectMany(p => p).OfType<string>().ToArray();
+        if (recovered.Length == 0) return result;
+        if (recovered.Any(MetalShader.GlesOnly)) { issue("使用 Android 外部图像，没有 Metal 版", false); return result; }
+        Dictionary<(int SubShader, int Pass), PassSamplers>? samplers = null;
+        try { samplers = VulkanSamplers.Read(shader); }
+        catch (Exception error) when (error is InvalidDataException or NotSupportedException or ArgumentException or OverflowException or IndexOutOfRangeException)
+        {
+            issue("采样方式未能从 Vulkan 程序读出，按没有该程序处理：" + error.Message, false);
+        }
+        foreach (var (s, sub) in shader["m_ParsedForm"]["m_SubShaders"].Items.Index())
+        foreach (var (p, pass) in sub["m_Passes"].Items.Index())
+        {
+            if (programs[s][p] is not { } program) continue;
+            var state = pass["m_State"];
+            try { result[s][p] = MetalShader.Convert(program, Get(state, "culling", Culls) == "Off", samplers?[(s, p)]) + "\n"; }
+            catch (Exception error) when (error is InvalidDataException or NotSupportedException) { issue($"Pass {state["m_Name"].Text} 的 Metal 程序未生成：{error.Message}", false); }
+        }
+        return result;
     }
 
     static string Property(Value p)
@@ -72,16 +117,17 @@ static class Shader
 
     static string Tags(Value tags) => "Tags { " + string.Join(' ', tags["tags"].Items.Select(p => Yaml.Quote(p.Items[0].Text) + "=" + Yaml.Quote(p.Items[1].Text))) + " }";
 
+    static string Get(Value owner, string name, string[]? words = null)
+    {
+        var value = owner[name];
+        if (value["name"].Text is { Length: > 0 } parameter && parameter != "<noninit>") return "[" + parameter + "]";
+        int number = (int)value["val"].Float;
+        return words is null ? N(value["val"].Float) : number >= 0 && number < words.Length ? words[number] : throw new InvalidDataException($"Shader 状态 {name}={number}");
+    }
+
     static string State(Value state)
     {
         StringBuilder text = new();
-        string Get(Value owner, string name, string[]? words = null)
-        {
-            var value = owner[name];
-            if (value["name"].Text is { Length: > 0 } parameter && parameter != "<noninit>") return "[" + parameter + "]";
-            int number = (int)value["val"].Float;
-            return words is null ? N(value["val"].Float) : number >= 0 && number < words.Length ? words[number] : throw new InvalidDataException($"Shader 状态 {name}={number}");
-        }
         int targets = state["rtSeparateBlend"].Number != 0 ? 8 : 1;
         for (int i = 0; i < targets; i++)
         {
@@ -94,7 +140,7 @@ static class Shader
             if (!mask.StartsWith('[')) { int bits = int.Parse(mask, CultureInfo.InvariantCulture); mask = bits == 0 ? "0" : string.Concat("RGBA".Where((_, bit) => (bits & (8 >> bit)) != 0)); }
             text.AppendLine("ColorMask " + mask + (targets == 1 ? "" : " " + i));
         }
-        text.AppendLine("Cull " + Get(state, "culling", ["Off", "Front", "Back"]));
+        text.AppendLine("Cull " + Get(state, "culling", Culls));
         text.AppendLine("ZTest " + Get(state, "zTest", Comparisons));
         text.AppendLine("ZWrite " + Get(state, "zWrite", ["Off", "On"]));
         text.AppendLine("ZClip " + Get(state, "zClip", ["False", "True"]));
@@ -116,9 +162,10 @@ static class Shader
         return text.AppendLine("}").ToString();
     }
 
-    static byte[][] Segments(Value shader)
+    // compiler 是 Unity 的着色器编译平台号：9 为 GLES3，18 为 Vulkan。
+    internal static byte[][] Segments(Value shader, int compiler)
     {
-        int platform = Array.FindIndex(shader["platforms"].Elements, v => v.Number == 9);
+        int platform = Array.FindIndex(shader["platforms"].Elements, v => v.Number == compiler);
         if (platform < 0) return [];
         long[] Row(string name)
         {
@@ -132,16 +179,21 @@ static class Shader
         return offsets.Select((offset, i) => Bundle.Decode(blob.AsSpan(checked((int)offset), checked((int)lengths[i])), checked((int)sizes[i]), lengths[i] == sizes[i] ? 0 : 2)).ToArray();
     }
 
-    static (string[] Keywords, string Source) Entry(byte[][] segments, int index)
+    internal static byte[] Blob(byte[][] segments, int index)
     {
-        if (segments.Length == 0) throw new InvalidDataException("缺少 GLES3 程序");
+        if (segments.Length == 0) throw new InvalidDataException("缺少目标平台的程序");
         Binary table = new(segments[0]);
         int count = table.Count(12);
         if (index < 0 || index >= count) throw new InvalidDataException("Shader 程序索引越界");
         table.Position = 4 + index * 12;
         int offset = table.Int(), length = table.Int(), segment = table.Int();
         if (segment < 0 || segment >= segments.Length) throw new InvalidDataException("Shader 分段索引越界");
-        Binary reader = new(segments[segment], offset: offset, length: length);
+        return new Binary(segments[segment], offset: offset).Take(length).ToArray();
+    }
+
+    static (string[] Keywords, string Source) Entry(byte[][] segments, int index)
+    {
+        Binary reader = new(Blob(segments, index));
         reader.Take(24);
         int keywords = reader.Count(4);
         string String() { string s = Encoding.UTF8.GetString(reader.Take(reader.Count())); reader.Align(); return s.TrimEnd('\0'); }
@@ -152,7 +204,7 @@ static class Shader
         return (words, source);
     }
 
-    static string Program(Value pass, byte[][] segments, Action<string> issue)
+    static string Program(Value pass, byte[][] segments, Action<string, bool> issue)
     {
         Dictionary<string, Variant> variants = [];
         foreach (var program in pass["progVertex"]["m_PlayerSubPrograms"].Items.SelectMany(tier => tier.Items))
@@ -172,7 +224,7 @@ static class Shader
         StringBuilder text = new();
         foreach (var group in groups) text.AppendLine("#pragma multi_compile _ " + string.Join(' ', group));
         double combinations = groups.Aggregate(1d, (n, group) => n * (group.Length + 1));
-        if (combinations > 4096) issue($"关键字组合约 {combinations:0} 种，构建前需按实际变体裁剪");
+        if (combinations > 4096) issue($"关键字组合约 {combinations:0} 种，构建前需按实际变体裁剪", false);
         foreach (string stage in new[] { "VERTEX", "FRAGMENT" })
         {
             var programs = ordered.Select(v => (Words: v.Keywords.ToHashSet(StringComparer.Ordinal), Lines: Units(stage == "VERTEX" ? v.Vertex : v.Fragment))).ToArray();
@@ -303,5 +355,14 @@ static class Shader
             }
             """);
         output.Meta(path, Output.Guid("graphics-setup"), "MonoImporter");
+        WriteInclude(output, MetalShader.Include);
+    }
+
+    // 各 Metal 程序共用的函数。
+    public static void WriteInclude(Output output, string path)
+    {
+        using var source = new StreamReader(typeof(Shader).Assembly.GetManifestResourceStream(Path.GetFileName(MetalShader.Include))!);
+        output.Write(path, source.ReadToEnd());
+        output.Meta(path, Output.Guid("metal-include"), "ShaderIncludeImporter");
     }
 }

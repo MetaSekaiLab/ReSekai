@@ -15,6 +15,7 @@ static void Reject(Action action)
     throw new Exception("应拒绝无效输入");
 }
 AnimationChecks.Basic();
+ResourceChecks.Basic();
 TerminalValueChecks.Run();
 LiveRecoveryChecks.AddressTakenArgument();
 SerialSourceChecks.Timeout();

@@ -124,7 +124,7 @@ static class Media
             case 48:
                 string name = value.Find("m_ParsedForm")?.Find("m_Name")?.Text ?? value["m_Name"].Text;
                 string source;
-                try { source = Shader.Generate(value, reason => output.Note("Shader", document.Path, reason, !reason.StartsWith("关键字组合", StringComparison.Ordinal))); }
+                try { source = Shader.Generate(value, (reason, error) => output.Note("Shader", document.Path, reason, error)); }
                 catch (Exception error) when (error is InvalidDataException or NotSupportedException)
                 {
                     source = $"// Shader 生成失败，详见 .resekai/report.json。\nShader {Yaml.Quote(name)} {{ SubShader {{ Pass {{ }} }} }}\n";
